@@ -51,6 +51,8 @@ class FakeTranscriptionSession:
     async def finish(self) -> str:
         if self.audio == b"fail":
             raise RuntimeError("provider exploded")
+        if self.audio == b"empty":
+            return ""
         return "hello streaming assistant"
 
     async def close(self) -> None:
@@ -215,3 +217,20 @@ def test_websocket_surfaces_pipeline_failures() -> None:
             "type": "error",
             "message": "provider exploded",
         }
+
+
+def test_websocket_skips_llm_when_transcript_is_empty() -> None:
+    with client.websocket_connect("/ws/voice/stream-turn") as websocket:
+        websocket.receive_json()
+
+        websocket.send_json({"type": "turn.start", "audioFormat": "pcm16", "sampleRate": 24000})
+        websocket.send_bytes(b"empty")
+        websocket.receive_json()
+        websocket.send_json({"type": "turn.end"})
+
+        assert websocket.receive_json() == {"type": "transcript.final", "text": ""}
+        assert websocket.receive_json() == {
+            "type": "error",
+            "message": "No speech was transcribed. Try speaking again.",
+        }
+        assert websocket.receive_json() == {"type": "turn.complete"}

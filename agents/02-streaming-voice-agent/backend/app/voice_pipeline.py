@@ -16,6 +16,7 @@ from .logging_config import get_logger
 logger = get_logger(__name__)
 
 TranscriptionDeltaHandler = Callable[[str], Awaitable[None]]
+FINAL_TRANSCRIPT_TIMEOUT_SECONDS = 6
 
 
 class RealtimeTranscriptionSession:
@@ -71,7 +72,10 @@ class RealtimeTranscriptionSession:
         if self._has_uncommitted_audio:
             self._segment_event.clear()
             try:
-                await asyncio.wait_for(self._segment_event.wait(), timeout=3)
+                await asyncio.wait_for(
+                    self._segment_event.wait(),
+                    timeout=FINAL_TRANSCRIPT_TIMEOUT_SECONDS,
+                )
             except asyncio.TimeoutError:
                 logger.debug("No additional transcription segment arrived after VAD turn end.")
 

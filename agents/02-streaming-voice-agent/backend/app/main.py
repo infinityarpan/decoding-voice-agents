@@ -137,6 +137,12 @@ async def process_turn(
         transcript = await transcription_session.finish()
         await send_event(websocket, "transcript.final", text=transcript)
 
+        if not transcript:
+            logger.info("Skipping assistant response because no speech was transcribed.")
+            await send_event(websocket, "error", message="No speech was transcribed. Try speaking again.")
+            await send_event(websocket, "turn.complete")
+            return
+
         assistant_parts: list[str] = []
         speech_buffer = ""
         audio_started = False
