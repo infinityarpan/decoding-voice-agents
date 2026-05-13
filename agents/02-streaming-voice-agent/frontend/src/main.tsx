@@ -1,11 +1,11 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { Cable, Mic, PlugZap, RotateCcw, Square } from "lucide-react";
+import { Cable, PlugZap, RotateCcw } from "lucide-react";
 
 import "./styles.css";
 
 type ConnectionStatus = "disconnected" | "connecting" | "connected" | "error";
-type TurnStatus = "idle" | "recording" | "processing" | "playing" | "error";
+type TurnStatus = "idle" | "listening" | "recording" | "processing" | "playing" | "error";
 
 type ServerEvent =
   | { type: "session.ready" }
@@ -21,6 +21,9 @@ type ServerEvent =
 
 const WS_BASE_URL = import.meta.env.VITE_WS_BASE_URL ?? "ws://127.0.0.1:8001";
 const TARGET_SAMPLE_RATE = 24000;
+const VAD_START_THRESHOLD = 0.025;
+const VAD_END_THRESHOLD = 0.015;
+const VAD_SILENCE_MS = 1200;
 
 function App() {
   const [connectionStatus, setConnectionStatus] =
@@ -45,6 +48,9 @@ function App() {
   const sourceBufferRef = React.useRef<SourceBuffer | null>(null);
   const pendingAudioChunksRef = React.useRef<ArrayBuffer[]>([]);
   const streamEndedRef = React.useRef(false);
+  const turnOpenRef = React.useRef(false);
+  const silenceStartedAtRef = React.useRef<number | null>(null);
+  const shouldResumeListeningRef = React.useRef(false);
 
   React.useEffect(() => {
     return () => {
@@ -81,6 +87,7 @@ function App() {
 
     socket.onopen = () => {
       setConnectionStatus("connected");
+      void startListening();
     };
 
     socket.onmessage = async (event) => {
@@ -105,7 +112,9 @@ function App() {
 
     socket.onclose = () => {
       setConnectionStatus("disconnected");
-      setTurnStatus((current) => (current === "recording" ? "idle" : current));
+      setTurnStatus((current) =>
+        current === "listening" || current === "recording" ? "idle" : current,
+      );
       cleanupStream();
     };
 
@@ -113,13 +122,14 @@ function App() {
   };
 
   const disconnect = () => {
-    stopRecording();
+    shouldResumeListeningRef.current = false;
+    stopListening();
     socketRef.current?.close();
     socketRef.current = null;
     setConnectionStatus("disconnected");
   };
 
-  const resetTurn = () => {
+  const clearTurnOutput = () => {
     setError("");
     setSentChunks(0);
     setReceivedAudioChunks(0);
@@ -128,23 +138,35 @@ function App() {
     setAssistantText("");
     pendingAudioChunksRef.current = [];
     streamEndedRef.current = false;
+    turnOpenRef.current = false;
+    silenceStartedAtRef.current = null;
     endMediaSource();
     if (audioUrlRef.current) {
       URL.revokeObjectURL(audioUrlRef.current);
       audioUrlRef.current = "";
       setAudioUrl("");
     }
+  };
+
+  const resetTurn = () => {
+    clearTurnOutput();
+    shouldResumeListeningRef.current = false;
+    turnOpenRef.current = false;
+    silenceStartedAtRef.current = null;
     setTurnStatus("idle");
   };
 
-  const startRecording = async () => {
+  const startListening = async (clearOutput = true) => {
     const socket = socketRef.current;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
-      setError("Connect before recording.");
+      setError("Connect before listening.");
       return;
     }
 
-    resetTurn();
+    cleanupStream();
+    if (clearOutput) {
+      resetTurn();
+    }
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -158,43 +180,91 @@ function App() {
       mediaSourceNodeRef.current = mediaSourceNode;
       processorRef.current = processor;
 
-      socket.send(
-        JSON.stringify({
-          type: "turn.start",
-          audioFormat: "pcm16",
-          sampleRate: TARGET_SAMPLE_RATE,
-        }),
-      );
-
       processor.onaudioprocess = (event) => {
         if (socket.readyState === WebSocket.OPEN) {
-          const pcm = floatTo16BitPcm(
-            event.inputBuffer.getChannelData(0),
-            audioContext.sampleRate,
-            TARGET_SAMPLE_RATE,
-          );
-          socket.send(pcm);
-          setSentChunks((count) => count + 1);
+          handleVadAudioFrame(event.inputBuffer.getChannelData(0), audioContext.sampleRate);
         }
       };
 
       mediaSourceNode.connect(processor);
       processor.connect(audioContext.destination);
-      setTurnStatus("recording");
+      setTurnStatus("listening");
     } catch {
       setTurnStatus("error");
       setError("Microphone permission was denied or no input device was found.");
     }
   };
 
-  const stopRecording = () => {
-    if (turnStatus === "recording") {
+  const stopListening = () => {
+    if (turnStatus === "listening" || turnStatus === "recording") {
+      const hadOpenTurn = turnOpenRef.current;
+      endSpeechTurn();
       cleanupStream();
-      if (socketRef.current?.readyState === WebSocket.OPEN) {
-        socketRef.current.send(JSON.stringify({ type: "turn.end" }));
-        setTurnStatus("processing");
-      }
+      setTurnStatus(hadOpenTurn ? "processing" : "idle");
     }
+  };
+
+  const handleVadAudioFrame = (samples: Float32Array, sourceSampleRate: number) => {
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+
+    const volume = calculateRms(samples);
+    const now = performance.now();
+
+    if (!turnOpenRef.current) {
+      if (volume < VAD_START_THRESHOLD) {
+        return;
+      }
+
+      startSpeechTurn();
+    }
+
+    const pcm = floatTo16BitPcm(samples, sourceSampleRate, TARGET_SAMPLE_RATE);
+    socket.send(pcm);
+    setSentChunks((count) => count + 1);
+
+    if (volume >= VAD_END_THRESHOLD) {
+      silenceStartedAtRef.current = null;
+      return;
+    }
+
+    silenceStartedAtRef.current ??= now;
+    if (now - silenceStartedAtRef.current >= VAD_SILENCE_MS) {
+      shouldResumeListeningRef.current = true;
+      endSpeechTurn();
+      cleanupStream();
+      setTurnStatus("processing");
+    }
+  };
+
+  const startSpeechTurn = () => {
+    if (turnOpenRef.current || socketRef.current?.readyState !== WebSocket.OPEN) {
+      return;
+    }
+
+    clearTurnOutput();
+    socketRef.current.send(
+      JSON.stringify({
+        type: "turn.start",
+        audioFormat: "pcm16",
+        sampleRate: TARGET_SAMPLE_RATE,
+      }),
+    );
+    turnOpenRef.current = true;
+    silenceStartedAtRef.current = null;
+    setTurnStatus("recording");
+  };
+
+  const endSpeechTurn = () => {
+    if (!turnOpenRef.current || socketRef.current?.readyState !== WebSocket.OPEN) {
+      return;
+    }
+
+    socketRef.current.send(JSON.stringify({ type: "turn.end" }));
+    turnOpenRef.current = false;
+    silenceStartedAtRef.current = null;
   };
 
   const handleServerEvent = (event: ServerEvent) => {
@@ -229,7 +299,13 @@ function App() {
         return;
       }
       case "turn.complete":
-        setTurnStatus((current) => (current === "playing" ? current : "idle"));
+        setTurnStatus((current) => {
+          if (current === "playing" || current === "listening" || current === "recording") {
+            return current;
+          }
+          resumeListeningAfterTurn();
+          return "idle";
+        });
         return;
       case "error":
         setTurnStatus("error");
@@ -341,7 +417,18 @@ function App() {
     setTurnStatus("playing");
     await playerRef.current.play().catch(() => {
       setTurnStatus("idle");
+      resumeListeningAfterTurn();
     });
+  };
+
+  const resumeListeningAfterTurn = () => {
+    if (
+      shouldResumeListeningRef.current &&
+      socketRef.current?.readyState === WebSocket.OPEN
+    ) {
+      shouldResumeListeningRef.current = false;
+      void startListening(false);
+    }
   };
 
   const endMediaSource = () => {
@@ -357,8 +444,7 @@ function App() {
   };
 
   const connected = connectionStatus === "connected";
-  const recording = turnStatus === "recording";
-  const busy = turnStatus === "recording" || turnStatus === "processing";
+  const listening = turnStatus === "listening" || turnStatus === "recording";
 
   return (
     <main className="app-shell">
@@ -378,28 +464,16 @@ function App() {
           {!connected ? (
             <button className="primary" onClick={connect}>
               <PlugZap size={20} aria-hidden="true" />
-              Connect
+              Connect Mic
             </button>
           ) : (
-            <button onClick={disconnect} disabled={recording}>
+            <button onClick={disconnect} disabled={turnStatus === "processing"}>
               <PlugZap size={20} aria-hidden="true" />
-              Disconnect
+              Disconnect Mic
             </button>
           )}
 
-          {!recording ? (
-            <button className="primary" onClick={startRecording} disabled={!connected || busy}>
-              <Mic size={20} aria-hidden="true" />
-              Record
-            </button>
-          ) : (
-            <button className="danger" onClick={stopRecording}>
-              <Square size={20} aria-hidden="true" />
-              Stop
-            </button>
-          )}
-
-          <button className="icon-button" onClick={resetTurn} disabled={recording} title="Reset">
+          <button className="icon-button" onClick={resetTurn} disabled={listening} title="Reset">
             <RotateCcw size={20} aria-hidden="true" />
           </button>
         </div>
@@ -432,7 +506,7 @@ function App() {
         <div className="result-grid">
           <article className="result-block">
             <h2>Transcript</h2>
-            <p>{transcript || "The final transcript appears after Stop."}</p>
+            <p>{transcript || "Transcript appears when speech is detected."}</p>
           </article>
 
           <article className="result-block">
@@ -444,12 +518,16 @@ function App() {
         <audio
           ref={playerRef}
           src={audioUrl}
-          onEnded={() => setTurnStatus("idle")}
+          onEnded={() => {
+            setTurnStatus("idle");
+            resumeListeningAfterTurn();
+          }}
           onPause={() => setTurnStatus((current) => (current === "playing" ? "idle" : current))}
         />
 
         <footer>
           <span>Input audio: PCM16 at {TARGET_SAMPLE_RATE / 1000} kHz</span>
+          <span>Browser VAD: {VAD_SILENCE_MS} ms silence</span>
           <span>WebSocket: {WS_BASE_URL}</span>
         </footer>
       </section>
@@ -467,6 +545,16 @@ function formatBytes(bytes: number) {
   }
 
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function calculateRms(samples: Float32Array) {
+  let sum = 0;
+
+  for (const sample of samples) {
+    sum += sample * sample;
+  }
+
+  return Math.sqrt(sum / samples.length);
 }
 
 function floatTo16BitPcm(

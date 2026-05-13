@@ -68,15 +68,12 @@ class RealtimeTranscriptionSession:
         )
 
     async def finish(self) -> str:
-        should_wait_for_final_segment = self._has_uncommitted_audio
-        if should_wait_for_final_segment:
+        if self._has_uncommitted_audio:
             self._segment_event.clear()
-        await self.connection.send_raw(json.dumps({"type": "input_audio_buffer.commit"}))
-        if should_wait_for_final_segment:
             try:
-                await asyncio.wait_for(self._segment_event.wait(), timeout=2)
-            except TimeoutError:
-                logger.debug("No additional transcription segment arrived after final commit.")
+                await asyncio.wait_for(self._segment_event.wait(), timeout=3)
+            except asyncio.TimeoutError:
+                logger.debug("No additional transcription segment arrived after VAD turn end.")
 
         return " ".join(self._completed_segments).strip()
 
